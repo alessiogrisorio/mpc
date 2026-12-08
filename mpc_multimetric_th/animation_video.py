@@ -27,12 +27,15 @@ from mpc_utils import LABELS, PALETTE, _frame_brt_slices, _rectangle, load_run
 from plot_utils import set_style
 
 
-RUNS = ("multi_space", "multi_time", "multi_all")
-DEFAULT_RUN = "multi_all"
-DEFAULT_SPEED = 2.0
+RUNS = ("multi_space", "multi_time", "multi_all", "mixed")
+DEFAULT_RUN = "mixed"
+DEFAULT_SPEED = 1.5
+DEFAULT_VALUE_PANEL = True
 VIDEO_SIZE = (1920, 824)
+VALUE_VIDEO_SIZE = (2440, VIDEO_SIZE[1])
 DPI = 160
 VIEW_BEHIND, VIEW_AHEAD = 10.0, 25.0
+VALUE_VIEW_AHEAD = VIEW_AHEAD - 5.0
 ROAD_BOTTOM, ROAD_TOP = -2.0, 6.0
 BRT_GRID = (241, 161)
 BRT_SMOOTHING = 0.5
@@ -52,15 +55,67 @@ def contour_paths(run, frame_ids, brt_dir):
     return paths
 
 
-def video_frames(run, frame_ids, contours):
+def value_panel(fig, road_ax, run):
+    """Draw the thesis value plot, aligned to the two road edges."""
+    road_ax.apply_aspect()
+    bounds = road_ax.get_position()
+    limits = road_ax.transData.transform([(0, ROAD_BOTTOM), (0, ROAD_TOP)])
+    bottom, top = fig.transFigure.inverted().transform(limits)[:, 1]
+    left = bounds.x1 + 155 / VALUE_VIDEO_SIZE[0]
+    ax = fig.add_axes((left, bottom, 0.973 - left, top - bottom))
+
+    times = run.input_time
+    values = np.where(run.hj["active"][:, 0, :], run.hj["V"], np.nan)
+    values[~np.isfinite(values)] = np.nan
+    sampled_times = times[np.isfinite(values).any(axis=1)]
+    if sampled_times.size > 1:
+        time_limits = (sampled_times[0], sampled_times[-1])
+    elif sampled_times.size == 1:
+        time_limits = (sampled_times[0] - run.dt / 2, sampled_times[0] + run.dt / 2)
+    else:
+        time_limits = (run.time[0], run.time[-1])
+    normalize = run.name == "multi_all"
+    if normalize:
+        # Same per-metric maximum as multimetric.ipynb, fixed across all frames.
+        for column, metric in enumerate(run.metrics):
+            curve = values[:, column]
+            finite = curve[np.isfinite(curve)]
+            if finite.size:
+                maximum = finite.max()
+                if maximum == 0:
+                    raise ValueError(f"{metric}: massimo nullo, normalizzazione non definita.")
+                values[:, column] = curve / maximum
+
+    lines = [
+        ax.plot(times, values[:, column], color=PALETTE[metric])[0]
+        for column, metric in enumerate(run.metrics)
+    ]
+    ax.axhline(0, color="black", linestyle="--", linewidth=0.9)
+    ax.set(
+        xlim=time_limits,
+        xlabel=r"$t\ [\mathrm{s}]$",
+        ylabel=r"$V\,/\,V_{\max}$" if normalize else r"$V$",
+    )
+    ax.autoscale_view(scalex=False, scaley=True)
+    ax.set_autoscaley_on(False)
+    ax.grid(True, which="major", color="gray", alpha=0.2, linewidth=0.6)
+    ax.set_axisbelow(True)
+    ax.tick_params(labelsize=14)
+    return times, values, lines
+
+
+def video_frames(run, frame_ids, contours, *, with_values=False):
     """Draw the saved trajectory with the layout of the thesis snapshot."""
     with plt.rc_context():
         set_style()
-        width, height = VIDEO_SIZE
+        width, height = VALUE_VIDEO_SIZE if with_values else VIDEO_SIZE
+        ahead = VALUE_VIEW_AHEAD if with_values else VIEW_AHEAD
         fig = plt.figure(figsize=(width / DPI, height / DPI), dpi=DPI, layout="none")
-        ax = fig.add_axes((0.126, 0.165, 0.829, 0.47))
+        road_scale = VIDEO_SIZE[0] / width
+        road_width = 0.829 * road_scale * (VIEW_BEHIND + ahead) / (VIEW_BEHIND + VIEW_AHEAD)
+        ax = fig.add_axes((0.126 * road_scale, 0.165, road_width, 0.47))
         ax.set(
-            ylim=(-2.15, 6.15), aspect="equal",
+            xlim=(-VIEW_BEHIND, ahead), ylim=(-2.15, 6.15), aspect="equal",
             xlabel=r"$X\ [\mathrm{m}]$", ylabel=r"$Y\ [\mathrm{m}]$",
             yticks=[-2, 0, 2, 4, 6],
         )
@@ -117,7 +172,7 @@ def video_frames(run, frame_ids, contours):
             for metric in run.metrics
         ]
         fig.legend(
-            handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.985),
+            handles=handles, loc="upper center", bbox_to_anchor=(0.5 * road_scale, 0.985),
             ncol=min(4, len(handles)), fontsize=22, columnspacing=0.8,
             handlelength=1.5, handletextpad=0.4, labelspacing=0.35,
             frameon=False,
@@ -131,10 +186,13 @@ def video_frames(run, frame_ids, contours):
         stage_dt = run.diagnostic.stage_dt
 
         try:
+            if with_values:
+                value_times, values, value_lines = value_panel(fig, ax, run)
             for index in frame_ids:
                 ego_x, ego_y, ego_heading = states[index, :3]
-                human_x = human_initial_x + human_speed * (index * run.dt)
-                ax.set_xlim(ego_x - VIEW_BEHIND, ego_x + VIEW_AHEAD)
+                time = index * run.dt
+                human_x = human_initial_x + human_speed * time
+                ax.set_xlim(ego_x - VIEW_BEHIND, ego_x + ahead)
                 ego_transform = Affine2D().rotate(ego_heading).translate(ego_x, ego_y)
                 ego_vehicle.set_transform(ego_transform + ax.transData)
                 human_vehicle.set_transform(Affine2D().translate(human_x, human_y) + ax.transData)
@@ -156,14 +214,19 @@ def video_frames(run, frame_ids, contours):
                     line.set_segments(contours.get((index, metric), ()))
                     line.set_transform(ego_transform + ax.transData)
 
+                if with_values:
+                    end = np.searchsorted(value_times, time + 1e-10, side="right")
+                    for column, line in enumerate(value_lines):
+                        line.set_data(value_times[:end], values[:end, column])
+
                 fig.canvas.draw()
                 yield fig.canvas.buffer_rgba()
         finally:
             plt.close(fig)
 
 
-def write_mp4(path, frames, fps, ffmpeg):
-    width, height = VIDEO_SIZE
+def write_mp4(path, frames, fps, ffmpeg, frame_size=VIDEO_SIZE):
+    width, height = frame_size
     with TemporaryDirectory(prefix=".animation_", dir=path.parent) as temp:
         target = Path(temp) / path.name
         command = [
@@ -198,6 +261,10 @@ def main():
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--speed", type=float, default=DEFAULT_SPEED,
                         help="Velocità di riproduzione, ad esempio 2 per 2×.")
+    parser.add_argument(
+        "--value-panel", action=argparse.BooleanOptionalAction,
+        default=DEFAULT_VALUE_PANEL, help="Mostra il pannello della value function.",
+    )
     args = parser.parse_args()
     if args.fps < 1:
         parser.error("--fps deve essere positivo.")
@@ -216,11 +283,13 @@ def main():
     print(f"{run.name}: preparo i contorni per {count} fotogrammi.", flush=True)
     contours = contour_paths(run, frame_ids, args.brt_dir)
     suffix = "" if args.speed == 1 else f"_{args.speed:g}x"
-    output = run.folder / f"animation_thesis{suffix}.mp4"
+    variant = "_values" if args.value_panel else ""
+    output = run.folder / f"animation_thesis{variant}{suffix}.mp4"
     print(f"Esporto {output}", flush=True)
-    frames = video_frames(run, frame_ids, contours)
+    frames = video_frames(run, frame_ids, contours, with_values=args.value_panel)
     try:
-        write_mp4(output, frames, args.fps, ffmpeg)
+        frame_size = VALUE_VIDEO_SIZE if args.value_panel else VIDEO_SIZE
+        write_mp4(output, frames, args.fps, ffmpeg, frame_size)
     finally:
         frames.close()
 
