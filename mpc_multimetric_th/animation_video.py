@@ -1,0 +1,229 @@
+"""Export a saved thesis MPC run as an MP4 for a presentation."""
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from contourpy import contour_generator
+import matplotlib
+import numpy as np
+
+matplotlib.use("Agg")
+
+from matplotlib import pyplot as plt
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
+from matplotlib.ticker import MultipleLocator, ScalarFormatter
+from matplotlib.transforms import Affine2D
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "grafici"))
+
+from mpc_utils import LABELS, PALETTE, _frame_brt_slices, _rectangle, load_run
+from plot_utils import set_style
+
+
+RUNS = ("multi_space", "multi_time", "multi_all")
+DEFAULT_RUN = "multi_all"
+DEFAULT_SPEED = 2.0
+VIDEO_SIZE = (1920, 824)
+DPI = 160
+VIEW_BEHIND, VIEW_AHEAD = 10.0, 25.0
+ROAD_BOTTOM, ROAD_TOP = -2.0, 6.0
+BRT_GRID = (241, 161)
+BRT_SMOOTHING = 0.5
+
+
+def contour_paths(run, frame_ids, brt_dir):
+    """Reuse the thesis slice interpolation and retain only the zero lines."""
+    paths = {}
+    for metric in run.metrics:
+        slices = _frame_brt_slices(
+            run, frame_ids, (metric,), brt_dir, BRT_SMOOTHING, BRT_GRID,
+        )
+        for (index, _), (xx, yy, values) in slices.items():
+            contours = contour_generator(x=xx[0], y=yy[:, 0], z=values)
+            paths[index, metric] = contours.lines(0.0)
+        del slices
+    return paths
+
+
+def video_frames(run, frame_ids, contours):
+    """Draw the saved trajectory with the layout of the thesis snapshot."""
+    with plt.rc_context():
+        set_style()
+        width, height = VIDEO_SIZE
+        fig = plt.figure(figsize=(width / DPI, height / DPI), dpi=DPI, layout="none")
+        ax = fig.add_axes((0.126, 0.165, 0.829, 0.47))
+        ax.set(
+            ylim=(-2.15, 6.15), aspect="equal",
+            xlabel=r"$X\ [\mathrm{m}]$", ylabel=r"$Y\ [\mathrm{m}]$",
+            yticks=[-2, 0, 2, 4, 6],
+        )
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax.spines["bottom"].set_position(("data", ROAD_BOTTOM))
+        ax.xaxis.set_major_locator(MultipleLocator(5))
+        ax.xaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+        ax.ticklabel_format(axis="x", style="plain", useOffset=False)
+        ax.tick_params(axis="x", length=3, pad=4, labelsize=22)
+        ax.tick_params(axis="y", length=0, labelsize=22)
+        ax.xaxis.label.set_fontsize(24)
+        ax.yaxis.label.set_fontsize(24)
+        ax.grid(False)
+
+        for y in (ROAD_BOTTOM, ROAD_TOP):
+            ax.axhline(y, color="black", linewidth=1.5, zorder=0.6)
+        for y in (0, 4):
+            ax.axhline(y, color="0.5", linestyle=":", linewidth=1.1, zorder=0.6)
+        ax.axhline(2, color="black", linestyle="--", linewidth=1.0, zorder=0.6)
+
+        ego_history, = ax.plot([], [], "-", color="tab:blue", zorder=2.5)
+        human_history, = ax.plot([], [], "-", color="tab:orange", zorder=0.2)
+        ego_prediction, = ax.plot(
+            [], [], "--", color="black", zorder=3, label="MPC prediction",
+        )
+        human_prediction, = ax.plot(
+            [], [], "--", color="tab:orange", zorder=0.3, label="Human prediction",
+        )
+
+        _rectangle(ax, np.zeros(3), 4.28, 1.80, "tab:orange", zorder=0.4)
+        human_vehicle = ax.patches[-1]
+        _rectangle(ax, np.zeros(3), 4.68, 2.20, "tab:blue")
+        ego_vehicle = ax.patches[-1]
+
+        road_clip = Rectangle(
+            (0, ROAD_BOTTOM), 1, ROAD_TOP - ROAD_BOTTOM,
+            transform=ax.get_yaxis_transform(),
+        )
+        brt_width = 1.2 * plt.rcParams["lines.linewidth"]
+        brt_lines = {}
+        for metric in run.metrics:
+            line = LineCollection(
+                [], colors=PALETTE[metric], linestyles="--", linewidths=brt_width,
+                zorder=3.5,
+            )
+            ax.add_collection(line, autolim=False)
+            line.set_clip_path(road_clip)
+            brt_lines[metric] = line
+
+        handles = [ego_prediction, human_prediction] + [
+            Line2D([], [], color=PALETTE[metric], linestyle="--",
+                   linewidth=brt_width, label=LABELS[metric])
+            for metric in run.metrics
+        ]
+        fig.legend(
+            handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.985),
+            ncol=min(4, len(handles)), fontsize=22, columnspacing=0.8,
+            handlelength=1.5, handletextpad=0.4, labelspacing=0.35,
+            frameon=False,
+        )
+
+        states = run.sim["simX"]
+        predictions = run.sim["simX_pred"]
+        human_initial_x = float(run.sim["X_H_initial"])
+        human_y = float(run.sim["Y_H_initial"])
+        human_speed = float(run.sim["v_H"])
+        stage_dt = run.diagnostic.stage_dt
+
+        try:
+            for index in frame_ids:
+                ego_x, ego_y, ego_heading = states[index, :3]
+                human_x = human_initial_x + human_speed * (index * run.dt)
+                ax.set_xlim(ego_x - VIEW_BEHIND, ego_x + VIEW_AHEAD)
+                ego_transform = Affine2D().rotate(ego_heading).translate(ego_x, ego_y)
+                ego_vehicle.set_transform(ego_transform + ax.transData)
+                human_vehicle.set_transform(Affine2D().translate(human_x, human_y) + ax.transData)
+
+                ego_history.set_data(states[:index + 1, 0], states[:index + 1, 1])
+                human_history.set_data((human_initial_x, human_x), (human_y, human_y))
+                if index < len(predictions):
+                    prediction = predictions[index]
+                    horizon = (len(prediction) - 1) * stage_dt
+                    ego_prediction.set_data(prediction[:, 0], prediction[:, 1])
+                    human_prediction.set_data(
+                        (human_x, human_x + human_speed * horizon), (human_y, human_y),
+                    )
+                else:
+                    ego_prediction.set_data([], [])
+                    human_prediction.set_data([], [])
+
+                for metric, line in brt_lines.items():
+                    line.set_segments(contours.get((index, metric), ()))
+                    line.set_transform(ego_transform + ax.transData)
+
+                fig.canvas.draw()
+                yield fig.canvas.buffer_rgba()
+        finally:
+            plt.close(fig)
+
+
+def write_mp4(path, frames, fps, ffmpeg):
+    width, height = VIDEO_SIZE
+    with TemporaryDirectory(prefix=".animation_", dir=path.parent) as temp:
+        target = Path(temp) / path.name
+        command = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pixel_format", "rgba",
+            "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "18",
+            "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart",
+            str(target),
+        ]
+        with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+            try:
+                with encoder.stdin as stream:
+                    for frame in frames:
+                        stream.write(frame)
+            except BrokenPipeError as error:
+                raise RuntimeError("FFmpeg ha interrotto la codifica.") from error
+            if encoder.wait() != 0:
+                raise RuntimeError("FFmpeg non ha completato la codifica.")
+        target.replace(path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "run", nargs="?", choices=RUNS, default=DEFAULT_RUN,
+        help="Nome della sottocartella in results (predefinito: %(default)s).",
+    )
+    parser.add_argument("--brt-dir", type=Path, default=ROOT / "brt")
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--speed", type=float, default=DEFAULT_SPEED,
+                        help="Velocità di riproduzione, ad esempio 2 per 2×.")
+    args = parser.parse_args()
+    if args.fps < 1:
+        parser.error("--fps deve essere positivo.")
+    if not np.isfinite(args.speed) or args.speed <= 0:
+        parser.error("--speed deve essere finito e positivo.")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        parser.error("FFmpeg non trovato nel PATH.")
+
+    run = load_run(args.run, ROOT)
+    missing = [metric for metric in run.metrics if not (args.brt_dir / f"{metric}.npz").is_file()]
+    if missing:
+        parser.error(f"BRT mancanti in {args.brt_dir}: {', '.join(missing)}. Usa --brt-dir.")
+    count = max(2, round(run.time[-1] * args.fps / args.speed))
+    frame_ids = np.rint(np.linspace(0, len(run.time) - 1, count)).astype(int)
+    print(f"{run.name}: preparo i contorni per {count} fotogrammi.", flush=True)
+    contours = contour_paths(run, frame_ids, args.brt_dir)
+    suffix = "" if args.speed == 1 else f"_{args.speed:g}x"
+    output = run.folder / f"animation_thesis{suffix}.mp4"
+    print(f"Esporto {output}", flush=True)
+    frames = video_frames(run, frame_ids, contours)
+    try:
+        write_mp4(output, frames, args.fps, ffmpeg)
+    finally:
+        frames.close()
+
+
+if __name__ == "__main__":
+    main()
