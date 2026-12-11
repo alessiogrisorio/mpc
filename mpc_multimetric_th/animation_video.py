@@ -28,7 +28,7 @@ from plot_utils import set_style
 
 
 RUNS = ("multi_space", "multi_time", "multi_all", "mixed", "Union")
-DEFAULT_RUN = "mixed"
+DEFAULT_RUN = "Union"
 DEFAULT_SPEED = 1.5
 DEFAULT_VALUE_PANEL = True
 VIDEO_SIZE = (1920, 824)
