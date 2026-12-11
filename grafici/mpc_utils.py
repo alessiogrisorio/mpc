@@ -229,7 +229,7 @@ def _fixed_brt_slice(values, coordinates, fixed, theta_period):
     return result
 
 
-def _frame_brt_slices(run, ids, metrics, brt_dir, smoothing, grid):
+def _frame_brt_slices(run, ids, metrics, brt_dir, smoothing, grid, *, include_constant_sign=False):
     """Load one value array at a time; gradients are not loaded."""
     result = {}
     for metric in metrics:
@@ -275,7 +275,7 @@ def _frame_brt_slices(run, ids, metrics, brt_dir, smoothing, grid):
                     sigma = (smoothing*(grid[1]-1)/(len(coordinates[1])-1),
                              smoothing*(grid[0]-1)/(len(coordinates[0])-1))
                     dense = gaussian_filter(dense, sigma=sigma, mode='nearest')
-                if dense.min() < 0 < dense.max():
+                if include_constant_sign or dense.min() < 0 < dense.max():
                     result[i, metric] = (xx, yy, dense)
     return result
 

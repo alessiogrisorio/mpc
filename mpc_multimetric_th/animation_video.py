@@ -27,7 +27,7 @@ from mpc_utils import LABELS, PALETTE, _frame_brt_slices, _rectangle, load_run
 from plot_utils import set_style
 
 
-RUNS = ("multi_space", "multi_time", "multi_all", "mixed")
+RUNS = ("multi_space", "multi_time", "multi_all", "mixed", "Union")
 DEFAULT_RUN = "mixed"
 DEFAULT_SPEED = 1.5
 DEFAULT_VALUE_PANEL = True
@@ -39,19 +39,38 @@ VALUE_VIEW_AHEAD = VIEW_AHEAD - 5.0
 ROAD_BOTTOM, ROAD_TOP = -2.0, 6.0
 BRT_GRID = (241, 161)
 BRT_SMOOTHING = 0.5
+UNION_COLOR = "#111111"
 
 
-def contour_paths(run, frame_ids, brt_dir):
+def contour_paths(run, frame_ids, brt_dir, *, include_union=False):
     """Reuse the thesis slice interpolation and retain only the zero lines."""
     paths = {}
+    union_slices = {}
     for metric in run.metrics:
         slices = _frame_brt_slices(
             run, frame_ids, (metric,), brt_dir, BRT_SMOOTHING, BRT_GRID,
+            include_constant_sign=include_union,
         )
         for (index, _), (xx, yy, values) in slices.items():
-            contours = contour_generator(x=xx[0], y=yy[:, 0], z=values)
-            paths[index, metric] = contours.lines(0.0)
+            if values.min() < 0 < values.max():
+                contours = contour_generator(x=xx[0], y=yy[:, 0], z=values)
+                paths[index, metric] = contours.lines(0.0)
+            if include_union:
+                if index not in union_slices:
+                    union_slices[index] = (xx, yy, values.copy())
+                else:
+                    ux, uy, minimum = union_slices[index]
+                    if not (np.array_equal(xx, ux) and np.array_equal(yy, uy)):
+                        raise ValueError("Union richiede griglie XY coincidenti.")
+                    np.minimum(minimum, values, out=minimum)
         del slices
+
+    # Union of unsafe sublevel sets: {min_i V_i <= 0}.
+    # Include constant-sign slices: a fully unsafe slice can cover all the others.
+    for index, (xx, yy, minimum) in union_slices.items():
+        if minimum.min() < 0 < minimum.max():
+            contours = contour_generator(x=xx[0], y=yy[:, 0], z=minimum)
+            paths[index, "Union"] = contours.lines(0.0)
     return paths
 
 
@@ -104,7 +123,7 @@ def value_panel(fig, road_ax, run):
     return times, values, lines
 
 
-def video_frames(run, frame_ids, contours, *, with_values=False):
+def video_frames(run, frame_ids, contours, *, with_values=False, include_union=False):
     """Draw the saved trajectory with the layout of the thesis snapshot."""
     with plt.rc_context():
         set_style()
@@ -171,6 +190,20 @@ def video_frames(run, frame_ids, contours, *, with_values=False):
                    linewidth=brt_width, label=LABELS[metric])
             for metric in run.metrics
         ]
+        if include_union:
+            union_width = 1.65 * brt_width
+            union_line = LineCollection(
+                [], colors=UNION_COLOR, linestyles="-", linewidths=union_width,
+                zorder=3.4,
+            )
+            ax.add_collection(union_line, autolim=False)
+            union_line.set_clip_path(road_clip)
+            brt_lines["Union"] = union_line
+            handles.append(Line2D(
+                [], [], color=UNION_COLOR, linestyle="-",
+                linewidth=union_width, label="Union",
+            ))
+
         fig.legend(
             handles=handles, loc="upper center", bbox_to_anchor=(0.5 * road_scale, 0.985),
             ncol=min(4, len(handles)), fontsize=22, columnspacing=0.8,
@@ -255,7 +288,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "run", nargs="?", choices=RUNS, default=DEFAULT_RUN,
-        help="Nome della sottocartella in results (predefinito: %(default)s).",
+        help="Nome della sottocartella in results, oppure Union per multi_all con il contorno unito (predefinito: %(default)s).",
     )
     parser.add_argument("--brt-dir", type=Path, default=ROOT / "brt")
     parser.add_argument("--fps", type=int, default=30)
@@ -274,19 +307,23 @@ def main():
     if ffmpeg is None:
         parser.error("FFmpeg non trovato nel PATH.")
 
-    run = load_run(args.run, ROOT)
+    include_union = args.run == "Union"
+    run = load_run("multi_all" if include_union else args.run, ROOT)
     missing = [metric for metric in run.metrics if not (args.brt_dir / f"{metric}.npz").is_file()]
     if missing:
         parser.error(f"BRT mancanti in {args.brt_dir}: {', '.join(missing)}. Usa --brt-dir.")
     count = max(2, round(run.time[-1] * args.fps / args.speed))
     frame_ids = np.rint(np.linspace(0, len(run.time) - 1, count)).astype(int)
     print(f"{run.name}: preparo i contorni per {count} fotogrammi.", flush=True)
-    contours = contour_paths(run, frame_ids, args.brt_dir)
+    contours = contour_paths(run, frame_ids, args.brt_dir, include_union=include_union)
     suffix = "" if args.speed == 1 else f"_{args.speed:g}x"
     variant = "_values" if args.value_panel else ""
-    output = run.folder / f"animation_thesis{variant}{suffix}.mp4"
+    stem = "animation_Union" if include_union else "animation_thesis"
+    output = run.folder / f"{stem}{variant}{suffix}.mp4"
     print(f"Esporto {output}", flush=True)
-    frames = video_frames(run, frame_ids, contours, with_values=args.value_panel)
+    frames = video_frames(
+        run, frame_ids, contours, with_values=args.value_panel, include_union=include_union,
+    )
     try:
         frame_size = VALUE_VIDEO_SIZE if args.value_panel else VIDEO_SIZE
         write_mp4(output, frames, args.fps, ffmpeg, frame_size)
