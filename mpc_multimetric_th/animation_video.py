@@ -27,7 +27,7 @@ from mpc_utils import LABELS, PALETTE, _frame_brt_slices, _rectangle, load_run
 from plot_utils import set_style
 
 
-RUNS = ("multi_space", "multi_time", "multi_all", "mixed", "Union")
+RUNS = ("multi_space", "multi_time", "multi_all", "mixed", "Union", "mixed_vs_union")
 DEFAULT_RUN = "Union"
 DEFAULT_SPEED = 1.5
 DEFAULT_VALUE_PANEL = True
@@ -40,9 +40,10 @@ ROAD_BOTTOM, ROAD_TOP = -2.0, 6.0
 BRT_GRID = (241, 161)
 BRT_SMOOTHING = 0.5
 UNION_COLOR = "#111111"
+GHOST_ALPHA = 0.35
 
 
-def contour_paths(run, frame_ids, brt_dir, *, include_union=False):
+def contour_paths(run, frame_ids, brt_dir, *, include_union=False, include_individual=True):
     """Reuse the thesis slice interpolation and retain only the zero lines."""
     paths = {}
     union_slices = {}
@@ -52,7 +53,7 @@ def contour_paths(run, frame_ids, brt_dir, *, include_union=False):
             include_constant_sign=include_union,
         )
         for (index, _), (xx, yy, values) in slices.items():
-            if values.min() < 0 < values.max():
+            if include_individual and values.min() < 0 < values.max():
                 contours = contour_generator(x=xx[0], y=yy[:, 0], z=values)
                 paths[index, metric] = contours.lines(0.0)
             if include_union:
@@ -123,7 +124,21 @@ def value_panel(fig, road_ax, run):
     return times, values, lines
 
 
-def video_frames(run, frame_ids, contours, *, with_values=False, include_union=False):
+def validate_ghost_run(run, ghost_run):
+    """The overlay shares the road, Human and time grid of the Mixed run."""
+    if run.time.shape != ghost_run.time.shape or not np.allclose(
+        run.time, ghost_run.time, rtol=0, atol=1e-9,
+    ):
+        raise ValueError("Mixed e Multi-all devono avere la stessa griglia temporale.")
+    for key in ("X_H_initial", "Y_H_initial", "v_H"):
+        if not np.allclose(run.sim[key], ghost_run.sim[key]):
+            raise ValueError(f"Mixed e Multi-all: scenario Human diverso ({key}).")
+
+
+def video_frames(
+    run, frame_ids, contours, *, with_values=False, include_union=False,
+    ghost_run=None, ghost_contours=None,
+):
     """Draw the saved trajectory with the layout of the thesis snapshot."""
     with plt.rc_context():
         set_style()
@@ -204,10 +219,39 @@ def video_frames(run, frame_ids, contours, *, with_values=False, include_union=F
                 linewidth=union_width, label="Union",
             ))
 
+        if ghost_run is not None:
+            validate_ghost_run(run, ghost_run)
+            ghost_states = ghost_run.sim["simX"]
+            ghost_predictions = ghost_run.sim["simX_pred"]
+            ghost_history, = ax.plot(
+                [], [], "-", color="tab:blue", alpha=GHOST_ALPHA, zorder=1.8,
+            )
+            ghost_prediction, = ax.plot(
+                [], [], "--", color="black", alpha=GHOST_ALPHA, zorder=1.9,
+            )
+            ghost_union_width = 1.65 * brt_width
+            ghost_union = LineCollection(
+                [], colors=UNION_COLOR, linestyles="-", linewidths=ghost_union_width,
+                alpha=GHOST_ALPHA, zorder=2.1,
+            )
+            ax.add_collection(ghost_union, autolim=False)
+            ghost_union.set_clip_path(road_clip)
+            _rectangle(ax, np.zeros(3), 4.68, 2.20, "tab:blue", zorder=2.3)
+            ghost_vehicle = ax.patches[-1]
+            ghost_vehicle.set_alpha(GHOST_ALPHA)
+            handles.extend((
+                Line2D([], [], color=UNION_COLOR, linestyle="-",
+                       linewidth=ghost_union_width, alpha=GHOST_ALPHA, label="Union"),
+                Rectangle((0, 0), 1, 1, facecolor="tab:blue", edgecolor="black",
+                          alpha=GHOST_ALPHA, label="Multi-all"),
+            ))
+
         fig.legend(
             handles=handles, loc="upper center", bbox_to_anchor=(0.5 * road_scale, 0.985),
-            ncol=min(4, len(handles)), fontsize=22, columnspacing=0.8,
-            handlelength=1.5, handletextpad=0.4, labelspacing=0.35,
+            ncol=min(5 if ghost_run is not None else 4, len(handles)), fontsize=22,
+            columnspacing=0.4 if ghost_run is not None else 0.8,
+            handlelength=1.2 if ghost_run is not None else 1.5,
+            handletextpad=0.4, labelspacing=0.35,
             frameon=False,
         )
 
@@ -246,6 +290,21 @@ def video_frames(run, frame_ids, contours, *, with_values=False, include_union=F
                 for metric, line in brt_lines.items():
                     line.set_segments(contours.get((index, metric), ()))
                     line.set_transform(ego_transform + ax.transData)
+
+                if ghost_run is not None:
+                    gx, gy, gh = ghost_states[index, :3]
+                    ghost_transform = Affine2D().rotate(gh).translate(gx, gy)
+                    ghost_vehicle.set_transform(ghost_transform + ax.transData)
+                    ghost_history.set_data(
+                        ghost_states[:index + 1, 0], ghost_states[:index + 1, 1],
+                    )
+                    if index < len(ghost_predictions):
+                        prediction = ghost_predictions[index]
+                        ghost_prediction.set_data(prediction[:, 0], prediction[:, 1])
+                    else:
+                        ghost_prediction.set_data([], [])
+                    ghost_union.set_segments(ghost_contours.get((index, "Union"), ()))
+                    ghost_union.set_transform(ghost_transform + ax.transData)
 
                 if with_values:
                     end = np.searchsorted(value_times, time + 1e-10, side="right")
@@ -288,7 +347,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "run", nargs="?", choices=RUNS, default=DEFAULT_RUN,
-        help="Nome della sottocartella in results, oppure Union per multi_all con il contorno unito (predefinito: %(default)s).",
+        help="Nome del run, Union oppure mixed_vs_union (predefinito: %(default)s).",
     )
     parser.add_argument("--brt-dir", type=Path, default=ROOT / "brt")
     parser.add_argument("--fps", type=int, default=30)
@@ -308,21 +367,34 @@ def main():
         parser.error("FFmpeg non trovato nel PATH.")
 
     include_union = args.run == "Union"
-    run = load_run("multi_all" if include_union else args.run, ROOT)
-    missing = [metric for metric in run.metrics if not (args.brt_dir / f"{metric}.npz").is_file()]
+    compare_union = args.run == "mixed_vs_union"
+    run_name = "multi_all" if include_union else "mixed" if compare_union else args.run
+    run = load_run(run_name, ROOT)
+    ghost_run = load_run("multi_all", ROOT) if compare_union else None
+    if ghost_run is not None:
+        validate_ghost_run(run, ghost_run)
+    required_metrics = dict.fromkeys((*run.metrics, *(ghost_run.metrics if ghost_run else ())))
+    missing = [metric for metric in required_metrics if not (args.brt_dir / f"{metric}.npz").is_file()]
     if missing:
         parser.error(f"BRT mancanti in {args.brt_dir}: {', '.join(missing)}. Usa --brt-dir.")
     count = max(2, round(run.time[-1] * args.fps / args.speed))
     frame_ids = np.rint(np.linspace(0, len(run.time) - 1, count)).astype(int)
     print(f"{run.name}: preparo i contorni per {count} fotogrammi.", flush=True)
     contours = contour_paths(run, frame_ids, args.brt_dir, include_union=include_union)
+    ghost_contours = None
+    if ghost_run is not None:
+        print("Multi-all: preparo il contorno Union.", flush=True)
+        ghost_contours = contour_paths(
+            ghost_run, frame_ids, args.brt_dir, include_union=True, include_individual=False,
+        )
     suffix = "" if args.speed == 1 else f"_{args.speed:g}x"
     variant = "_values" if args.value_panel else ""
-    stem = "animation_Union" if include_union else "animation_thesis"
+    stem = "animation_Union" if include_union else "animation_mixed_vs_union" if compare_union else "animation_thesis"
     output = run.folder / f"{stem}{variant}{suffix}.mp4"
     print(f"Esporto {output}", flush=True)
     frames = video_frames(
         run, frame_ids, contours, with_values=args.value_panel, include_union=include_union,
+        ghost_run=ghost_run, ghost_contours=ghost_contours,
     )
     try:
         frame_size = VALUE_VIDEO_SIZE if args.value_panel else VIDEO_SIZE
